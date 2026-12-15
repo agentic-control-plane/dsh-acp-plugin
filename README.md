@@ -104,6 +104,10 @@ In every other case nobody can answer the prompt, so the held call is blocked in
 - [What ACP can see and control in dsh](https://agenticcontrolplane.com/controls/dsh): the controls reference
 - [The launch write-up](https://agenticcontrolplane.com/blog/deepseek-harness-acp-integration): dsh's interception surface, what the integration caught on day one, and where dsh lands on the [cross-harness coverage table](https://agenticcontrolplane.com/coverage)
 
+## Proxies and company certificates
+
+If your network sends HTTPS through a proxy, ACP uses it. It reads `HTTPS_PROXY` (and `NO_PROXY`) first, then the proxy the installer saved in `~/.acp/network.json`. If your company inspects HTTPS with its own certificate, set `NODE_EXTRA_CA_CERTS` to that certificate file, or let the installer save it. With none of these set, nothing changes.
+
 ## Test
 
 ```sh

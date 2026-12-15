@@ -23,13 +23,315 @@
  * @module @agenticcontrolplane/dsh
  */
 
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
+
+// acp-net:begin
+// Network route for calls to ACP.
+//
+// Default: the platform fetch, untouched. Only when a proxy or an extra CA
+// file is configured does a request leave through the code below: an
+// HTTPS-over-CONNECT tunnel built from node:http and node:tls (no
+// dependencies), loaded lazily so the default path pays nothing for it.
+//
+// Sources, in order:
+//   1. HTTPS_PROXY / https_proxy (NO_PROXY / no_proxy is honoured)
+//   2. ~/.acp/network.json, written by the installer:
+//      { "proxy": "http://host:port" | null, "caFile": "<abs path>" | null,
+//        "source": "...", "writtenAt": "<ISO time>" }
+// NODE_EXTRA_CA_CERTS is honoured by Node itself. When network.json names a
+// caFile, its certificates are trusted in addition to Node's roots (and the
+// NODE_EXTRA_CA_CERTS file, which Node drops once a custom list is passed).
+
+// How long the proxy gets to accept the CONNECT before the request goes
+// direct instead (a laptop that left the office network still has the
+// office proxy in network.json).
+const NET_PROXY_CONNECT_MS = 1000;
+
+function netAbortError() {
+  const e = new Error("This operation was aborted");
+  e.name = "AbortError";
+  return e;
+}
+
+function netBareHost(hostname) {
+  return String(hostname).toLowerCase().replace(/^\[|\]$/g, "");
+}
+
+// "http://user:pass@host:port" -> { host, port, auth, label }, or null when
+// empty, malformed, or not an http:// proxy. `label` never carries credentials.
+export function parseProxy(raw) {
+  if (typeof raw !== "string" || raw.trim() === "") return null;
+  const text = raw.trim();
+  try {
+    const u = new URL(text.includes("://") ? text : `http://${text}`);
+    if (u.protocol !== "http:" || !u.hostname) return null;
+    const host = netBareHost(u.hostname);
+    const port = Number(u.port) || 80;
+    const auth = u.username
+      ? "Basic " + Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`).toString("base64")
+      : null;
+    return { host, port, auth, label: `${host}:${port}` };
+  } catch {
+    return null;
+  }
+}
+
+// NO_PROXY: comma-separated; "*" matches everything; an entry matches the
+// host itself and its subdomains; an optional ":port" must match too.
+export function noProxyMatch(hostname, port, noProxy) {
+  if (typeof noProxy !== "string" || noProxy.trim() === "") return false;
+  const host = netBareHost(hostname);
+  for (const part of noProxy.split(",")) {
+    let entry = part.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry === "*") return true;
+    let entryPort = "";
+    const m = entry.match(/^([^:]*|\[.*\]):(\d+)$/);
+    if (m) { entry = m[1]; entryPort = m[2]; }
+    entry = netBareHost(entry).replace(/^\*?\./, "");
+    if (!entry) continue;
+    if (entryPort && entryPort !== String(port)) continue;
+    if (host === entry || host.endsWith(`.${entry}`)) return true;
+  }
+  return false;
+}
+
+// ~/.acp/network.json -> { proxy, caFile }. Anything unexpected (missing,
+// not a regular file, bad JSON, relative caFile) reads as "not configured".
+export function readNetworkFile(dir) {
+  try {
+    const p = join(dir, "network.json");
+    if (!lstatSync(p).isFile()) return { proxy: null, caFile: null };
+    const j = JSON.parse(readFileSync(p, "utf8"));
+    if (!j || typeof j !== "object" || Array.isArray(j)) return { proxy: null, caFile: null };
+    return {
+      proxy: typeof j.proxy === "string" && j.proxy.trim() ? j.proxy.trim() : null,
+      caFile: typeof j.caFile === "string" && isAbsolute(j.caFile) ? j.caFile : null,
+    };
+  } catch {
+    return { proxy: null, caFile: null };
+  }
+}
+
+function netPickEnv(env, names) {
+  for (const n of names) {
+    const v = env?.[n];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return "";
+}
+
+// -> { proxy: {host,port,auth,label} | null, noProxy, caFile, extraCaFile }
+export function resolveNetwork(env = process.env, dir = join(homedir(), ".acp")) {
+  const file = readNetworkFile(dir);
+  return {
+    proxy: parseProxy(netPickEnv(env, ["HTTPS_PROXY", "https_proxy"])) ?? parseProxy(file.proxy ?? ""),
+    noProxy: netPickEnv(env, ["NO_PROXY", "no_proxy"]),
+    caFile: file.caFile,
+    extraCaFile: netPickEnv(env, ["NODE_EXTRA_CA_CERTS"]) || null,
+  };
+}
+
+// null = use the platform fetch exactly as before. Otherwise the route for
+// this URL: { proxy | null, caFile | null, extraCaFile, host, port, path }.
+export function routeFor(url, net) {
+  let u;
+  try { u = new URL(String(url)); } catch { return null; }
+  if (u.protocol !== "https:" || !net) return null;
+  const port = Number(u.port) || 443;
+  const proxy = net.proxy && !noProxyMatch(u.hostname, port, net.noProxy) ? net.proxy : null;
+  if (!proxy && !net.caFile) return null;
+  return {
+    proxy, caFile: net.caFile ?? null, extraCaFile: net.extraCaFile ?? null,
+    host: netBareHost(u.hostname), port, path: `${u.pathname}${u.search}`,
+  };
+}
+
+async function netLoadCa(route) {
+  if (!route.caFile) return undefined; // Node's own trust list, NODE_EXTRA_CA_CERTS included
+  const tls = await import("node:tls");
+  const ca = [...tls.rootCertificates];
+  for (const f of [route.extraCaFile, route.caFile]) {
+    if (!f) continue;
+    try { ca.push(readFileSync(f, "utf8")); } catch { /* unreadable: keep the rest */ }
+  }
+  return ca;
+}
+
+function netProxyConnect(http, route, signal) {
+  return new Promise((resolve, reject) => {
+    const target = `${route.host.includes(":") ? `[${route.host}]` : route.host}:${route.port}`;
+    const req = http.request({
+      host: route.proxy.host, port: route.proxy.port, method: "CONNECT", path: target, agent: false,
+      headers: { Host: target, ...(route.proxy.auth ? { "Proxy-Authorization": route.proxy.auth } : {}) },
+    });
+    let done = false;
+    const finish = (fn, v) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      fn(v);
+    };
+    const onAbort = () => { req.destroy(); finish(reject, netAbortError()); };
+    const timer = setTimeout(() => {
+      req.destroy();
+      const e = new Error(`proxy ${route.proxy.label} did not answer`);
+      e.proxyUnreachable = true;
+      finish(reject, e);
+    }, NET_PROXY_CONNECT_MS);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    req.once("connect", (res, socket, head) => {
+      if (res.statusCode < 200 || res.statusCode > 299) {
+        socket.destroy();
+        finish(reject, new Error(`proxy ${route.proxy.label} refused the connection (HTTP ${res.statusCode})`));
+        return;
+      }
+      if (head && head.length) socket.unshift(head);
+      finish(resolve, socket);
+    });
+    req.once("error", (err) => {
+      const e = new Error(`proxy ${route.proxy.label} unreachable (${err?.code || err?.message || "error"})`);
+      e.proxyUnreachable = true;
+      finish(reject, e);
+    });
+    req.end();
+  });
+}
+
+function netTlsConnect(tls, isIP, route, rawSocket, ca, signal) {
+  return new Promise((resolve, reject) => {
+    const socket = tls.connect({
+      host: route.host, port: route.port,
+      ...(isIP(route.host) ? {} : { servername: route.host }),
+      ...(rawSocket ? { socket: rawSocket } : {}),
+      ...(ca ? { ca } : {}),
+      ALPNProtocols: ["http/1.1"],
+    });
+    let done = false;
+    const finish = (fn, v) => {
+      if (done) return;
+      done = true;
+      signal?.removeEventListener("abort", onAbort);
+      fn(v);
+    };
+    const onAbort = () => { socket.destroy(); finish(reject, netAbortError()); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    socket.once("secureConnect", () => finish(resolve, socket));
+    socket.once("error", (err) => {
+      socket.destroy();
+      finish(reject, new Error(`secure connection to ${route.host} failed (${err?.code || err?.message || "error"})`));
+    });
+  });
+}
+
+function netRequest(http, socket, init, route, signal) {
+  return new Promise((resolve, reject) => {
+    const headers = {};
+    const given = init.headers ?? {};
+    const pairs = typeof given.entries === "function" && typeof given.get === "function" ? [...given.entries()] : Object.entries(given);
+    for (const [k, v] of pairs) headers[k] = String(v);
+    const body = init.body == null ? null : Buffer.from(String(init.body), "utf8");
+    if (body && !Object.keys(headers).some((k) => k.toLowerCase() === "content-length")) headers["Content-Length"] = String(body.length);
+    const req = http.request({
+      host: route.host, port: route.port, defaultPort: 443,
+      method: init.method || "GET", path: route.path, headers,
+      // No `agent` key here: Node uses createConnection only when no agent is
+      // set (agent: false would make a new agent that dials the host itself).
+      createConnection: () => socket,
+    });
+    let done = false;
+    const finish = (fn, v) => {
+      if (done) return;
+      done = true;
+      signal?.removeEventListener("abort", onAbort);
+      socket.destroy();
+      fn(v);
+    };
+    const onAbort = () => { req.destroy(); finish(reject, netAbortError()); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    req.once("error", (err) => finish(reject, new Error(`request to ${route.host} failed (${err?.code || err?.message || "error"})`)));
+    req.once("response", (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.once("error", (err) => finish(reject, new Error(`response from ${route.host} failed (${err?.code || err?.message || "error"})`)));
+      res.once("end", () => {
+        const code = Number(res.statusCode);
+        const status = code >= 200 && code <= 599 ? code : 502;
+        const h = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) {
+          try { if (v !== undefined) h.set(k, Array.isArray(v) ? v.join(", ") : String(v)); } catch { /* skip a header fetch would reject */ }
+        }
+        const payload = status === 204 || status === 205 || status === 304 ? null : Buffer.concat(chunks);
+        let response;
+        try { response = new Response(payload, { status, statusText: res.statusMessage || "", headers: h }); }
+        catch { response = new Response(payload, { status, headers: h }); }
+        finish(resolve, response);
+      });
+    });
+    req.end(body ?? undefined);
+  });
+}
+
+// fetch-shaped: resolves to a real Response; rejects with an Error whose
+// message says which hop failed, or with name "AbortError" when init.signal fires.
+// Supports what the hook uses: method, headers, a string body, signal.
+export async function tunnelFetch(url, init = {}, route) {
+  const signal = init.signal;
+  if (signal?.aborted) throw netAbortError();
+  const [http, tls, net] = await Promise.all([import("node:http"), import("node:tls"), import("node:net")]);
+  const ca = await netLoadCa(route);
+  let rawSocket = null;
+  let proxyNote = "";
+  if (route.proxy) {
+    try {
+      rawSocket = await netProxyConnect(http, route, signal);
+    } catch (err) {
+      // The proxy answered with a refusal, or the caller gave up: report that.
+      // The proxy could not be reached at all: go direct (off the office network).
+      if (!err?.proxyUnreachable) throw err;
+      proxyNote = err.message;
+      if (!route.caFile) {
+        try { return await fetch(url, init); }
+        catch (direct) {
+          if (direct?.name === "AbortError" || direct?.name === "TimeoutError") throw direct;
+          throw new Error(`${proxyNote}; direct connection also failed (${direct?.cause?.code || direct?.message || "error"})`);
+        }
+      }
+    }
+  }
+  try {
+    const socket = await netTlsConnect(tls, net.isIP, route, rawSocket, ca, signal);
+    return await netRequest(http, socket, init, route, signal);
+  } catch (err) {
+    if (proxyNote && err?.name !== "AbortError") throw new Error(`${proxyNote}; direct connection also failed (${err?.message || "error"})`);
+    throw err;
+  }
+}
+
+// Drop-in for fetch(url, init) on every call to ACP. `opts.net` is a result of
+// resolveNetwork() the caller fixed earlier; `opts.env` / `opts.dir` are for
+// callers that carry their own environment or ~/.acp location, and tests.
+let netCached;
+export function acpFetch(url, init, opts) {
+  let route = null;
+  try {
+    const net = opts?.net
+      ?? (opts ? resolveNetwork(opts.env ?? process.env, opts.dir ?? join(homedir(), ".acp")) : (netCached ??= resolveNetwork()));
+    route = routeFor(url, net);
+  } catch {
+    route = null;
+  }
+  if (!route) return fetch(url, init);
+  return tunnelFetch(url, init, route);
+}
+// acp-net:end
 
 export const name = 'acp'
 
-export const PLUGIN_VERSION = '0.1.7'
+export const PLUGIN_VERSION = '0.2.0'
 
 /**
  * Session-receipt contract (gatewaystack-connect#606, same one line as the
@@ -177,6 +479,10 @@ export function apply(ctx, config = {}) {
     'X-GS-Client': `dsh-plugin/${PLUGIN_VERSION}`,
   }
 
+  // Proxy and company CA, read once at load. Not per call: a session must not
+  // be able to re-point its own policy checks by writing ~/.acp/network.json.
+  const net = resolveNetwork(process.env, join(homedir(), '.acp'))
+
   // --- Session receipt bookkeeping. In-memory per session id; a stats
   // failure must never affect a call, so every touch is wrapped. ---
   const sessionStats = new Map()
@@ -218,9 +524,11 @@ export function apply(ctx, config = {}) {
     const abort = () => controller.abort()
     signal?.addEventListener('abort', abort, { once: true })
     try {
-      const res = await fetch(`${govern}${path}`, {
+      // Through the configured proxy / company CA when there is one, otherwise
+      // the bare fetch. The route was fixed when the plugin loaded.
+      const res = await acpFetch(`${govern}${path}`, {
         method: 'POST', headers, body: JSON.stringify(payload), signal: controller.signal,
-      })
+      }, { net })
       if (!res.ok) {
         // Tagged so the pre-execute retry can tell "the server answered with
         // a status" from "the request never landed". Re-rolling a 429 would
