@@ -83,8 +83,8 @@ Override the row in your profile's `cordis.patch.yml`:
 
 If the gateway is down, dsh keeps working, and you are told the calls weren't checked:
 
-- **Interactive sessions fail open, loudly.** If the gateway is unreachable, the call proceeds, a `[ACP] ⚠ UNGOVERNED` warning is logged, and a line lands in `~/.acp/lapse.log`.
-- **Unattended agents fail closed.** With nobody watching, a call that can't be checked is blocked.
+- **Interactive sessions fail open, loudly.** If the gateway is unreachable, the call proceeds, a `[ACP] ⚠ UNGOVERNED` warning is logged, and a line lands in `~/.acp/lapse.log`. On a machine that has never reached ACP, the "not protected yet" notice below replaces that warning.
+- **Unattended agents fail closed.** With nobody watching, a call that can't be checked is blocked. The exception is a machine that has never reached ACP (often a proxy or firewall in the way): there every call proceeds with a "not protected yet" notice and a `~/.acp/lapse.log` line, until the first answer arrives or you set `ACP_FAIL_MODE=closed` (or `closed` in `~/.acp/failmode`). The first answer is recorded in `~/.acp/first-contact`; where that file can't persist (a CI runner or container with a fresh or read-only home), set `ACP_FAIL_MODE=closed` to keep unattended agents blocked during an outage.
 - Both rules need a key. With no key the plugin warns and every call runs unchecked.
 - This only applies when the gateway can't be reached. If it answers `deny`, the call is stopped (checked on dsh 0.2.2-rc.1 with plugin 0.1.6).
 

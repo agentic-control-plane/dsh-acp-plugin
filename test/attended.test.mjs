@@ -1,13 +1,21 @@
 // Attended claim: a person can be asked only when dsh's approval service is
 // mounted, stdin and stdout are terminals, and the run is not CI. In every
 // other case a gateway ask is turned into a deny.
-import { test } from 'node:test'
+import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { apply, hasTerminal, setTerminalForTest } from '../index.js'
 
 // Each case sets CI itself; the runner's own CI variable must not decide them.
 delete process.env.CI
+
+// A verdict writes ~/.acp/first-contact: keep it in a temp HOME, never the real one.
+const savedHome = process.env.HOME
+process.env.HOME = mkdtempSync(join(tmpdir(), 'acp-dsh-attended-'))
+after(() => { process.env.HOME = savedHome })
 
 function fakeCtx({ approval } = {}) {
   const listeners = {}

@@ -5,7 +5,7 @@
 import { test, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, firstDeletedNotice } from '../index.js'
@@ -93,7 +93,14 @@ test('403 is treated like 401', async () => {
   assert.match(d.reason, /Key rejected \(HTTP 403\)/)
 })
 
+/** Marks the temp HOME as a machine that has reached ACP before. */
+function markConnected() {
+  mkdirSync(join(home, '.acp'), { recursive: true })
+  writeFileSync(join(home, '.acp', 'first-contact'), '{"at":"2026-01-01T00:00:00.000Z","client":"test/0"}\n')
+}
+
 test('5xx keeps the outage posture', async () => {
+  markConnected()
   const { server, base } = await stubGateway(503, { error: 'down' })
   const ctx = fakeCtx()
   assert.equal((await mount(ctx, base, 'interactive')(execFor(), NEXT)).kind, 'allow')
@@ -133,6 +140,21 @@ test('unattended workspace_deleted denies every call with the deleted message', 
     assert.match(d.reason, /acp-uninstall/)
   }
   server.close()
+})
+
+test('a 401 is handled the same with first-contact present, and does not touch the file', async () => {
+  markConnected()
+  const before = readFileSync(join(home, '.acp', 'first-contact'))
+  const { server, base } = await stubGateway(401, undefined)
+  const d = await mount(fakeCtx(), base, 'background')(execFor(), NEXT)
+  const ctx = fakeCtx()
+  const i = await mount(ctx, base, 'interactive')(execFor(), NEXT)
+  server.close()
+  assert.equal(d.kind, 'deny')
+  assert.match(d.reason, /Key rejected \(HTTP 401\)/)
+  assert.equal(i.kind, 'allow')
+  assert.match(ctx.warnings[0], /^\[ACP\] ⚠ KEY REJECTED \(HTTP 401\)/)
+  assert.deepEqual(readFileSync(join(home, '.acp', 'first-contact')), before)
 })
 
 test('no session id: notice at most once per 24h', () => {

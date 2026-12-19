@@ -33,11 +33,15 @@ const EXEC = {
 
 const ENV_KEYS = ["HOME", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"];
 
-/** Run `fn` with HOME at a temp dir holding .acp/network.json (or none) and no proxy variables. */
+/**
+ * Run `fn` with HOME at a temp dir holding .acp/network.json (or none) and no proxy variables.
+ * .acp/first-contact is present: the outage posture here is that of a machine that has reached ACP.
+ */
 async function withHome(network, fn) {
   const saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
   const home = mkdtempSync(join(tmpdir(), "acp-home-"));
   mkdirSync(join(home, ".acp"), { recursive: true });
+  writeFileSync(join(home, ".acp", "first-contact"), '{"at":"2026-01-01T00:00:00.000Z","client":"test/0"}\n');
   if (network) writeFileSync(join(home, ".acp", "network.json"), JSON.stringify({ source: "test", writtenAt: new Date().toISOString(), ...network }));
   for (const k of ENV_KEYS) delete process.env[k];
   process.env.HOME = home;

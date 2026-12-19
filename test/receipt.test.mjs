@@ -1,10 +1,18 @@
 // Session receipt (gatewaystack-connect#606): one honest line at session end
 // — calls governed, anything ACP said, deep link to THIS session — and
 // nothing at all for sessions with zero governed calls.
-import { test } from 'node:test'
+import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { apply, buildReceiptMessage } from '../index.js'
+
+// A verdict writes ~/.acp/first-contact: keep it in a temp HOME, never the real one.
+const savedHome = process.env.HOME
+process.env.HOME = mkdtempSync(join(tmpdir(), 'acp-dsh-receipt-'))
+after(() => { process.env.HOME = savedHome })
 
 function fakeCtx() {
   const listeners = {}
