@@ -46,7 +46,7 @@ export const KEY = made ? made.key : null;
 
 const listen = (server) => new Promise((r) => server.listen(0, "127.0.0.1", () => r(server.address().port)));
 
-/** `handler(req, body)` returns { status, json } or null (never answer). Default: 200 { decision: "allow" }. */
+/** `handler(req, body)` returns { status, json } or { status, raw, type } or null (never answer). Default: 200 { decision: "allow" }. */
 export async function startTlsGateway(handler = () => ({ status: 200, json: { decision: "allow" } })) {
   if (!CERT) throw new Error(NO_CERT_REASON);
   const seen = [];
@@ -58,8 +58,8 @@ export async function startTlsGateway(handler = () => ({ status: 200, json: { de
       const out = handler(req, body);
       if (!out) return;
       if (out.status === 204) { res.writeHead(204); res.end(); return; }
-      res.writeHead(out.status, { "content-type": "application/json", ...(out.headers ?? {}) });
-      res.end(JSON.stringify(out.json ?? {}));
+      res.writeHead(out.status, { "content-type": out.type ?? "application/json", ...(out.headers ?? {}) });
+      res.end(out.raw ?? JSON.stringify(out.json ?? {}));
     });
   });
   const port = await listen(server);
@@ -67,29 +67,58 @@ export async function startTlsGateway(handler = () => ({ status: 200, json: { de
   return { seen, port, base: `https://localhost:${port}`, close: () => { server.closeAllConnections?.(); server.close(); } };
 }
 
-/** A CONNECT proxy that only ever dials loopback. `proxy.status = 407` makes it refuse. */
+/**
+ * A CONNECT proxy that only ever dials loopback. `proxy.status = 407` makes it refuse;
+ * `proxy.delayMs` delays every answer; `proxy.upstreamPort` dials that port whatever
+ * the target says (so the target's own port can stand for a blocked direct route).
+ */
 export async function startConnectProxy() {
   const connects = [];
-  const state = { status: 200 };
+  const state = { status: 200, delayMs: 0, upstreamPort: null };
   const server = http.createServer((req, res) => { res.writeHead(400); res.end(); });
   server.on("connect", (req, clientSocket, head) => {
     connects.push({ target: req.url, auth: req.headers["proxy-authorization"] });
-    if (state.status !== 200) { clientSocket.end(`HTTP/1.1 ${state.status} Refused\r\n\r\n`); return; }
-    const [host, port] = req.url.split(":");
-    if (host !== "localhost" && host !== "127.0.0.1") { clientSocket.end("HTTP/1.1 403 Forbidden\r\n\r\n"); return; }
-    const upstream = net.connect(Number(port), "127.0.0.1", () => {
-      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-      if (head.length) upstream.write(head);
-      upstream.pipe(clientSocket);
-      clientSocket.pipe(upstream);
-    });
-    upstream.on("error", () => clientSocket.destroy());
-    clientSocket.on("error", () => upstream.destroy());
+    clientSocket.on("error", () => {});
+    const answer = () => {
+      if (clientSocket.destroyed) return;
+      if (state.status !== 200) { clientSocket.end(`HTTP/1.1 ${state.status} Refused\r\n\r\n`); return; }
+      const [host, port] = req.url.split(":");
+      if (host !== "localhost" && host !== "127.0.0.1") { clientSocket.end("HTTP/1.1 403 Forbidden\r\n\r\n"); return; }
+      const upstream = net.connect(Number(state.upstreamPort ?? port), "127.0.0.1", () => {
+        if (clientSocket.destroyed) { upstream.destroy(); return; }
+        clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head.length) upstream.write(head);
+        upstream.pipe(clientSocket);
+        clientSocket.pipe(upstream);
+      });
+      upstream.on("error", () => clientSocket.destroy());
+      clientSocket.on("error", () => upstream.destroy());
+      clientSocket.on("close", () => upstream.destroy());
+    };
+    if (state.delayMs > 0) setTimeout(answer, state.delayMs); else answer();
   });
   const port = await listen(server);
   return {
     connects, port, url: `http://127.0.0.1:${port}`,
     set status(v) { state.status = v; },
+    set delayMs(v) { state.delayMs = v; },
+    set upstreamPort(v) { state.upstreamPort = v; },
     close: () => { server.closeAllConnections?.(); server.close(); },
   };
+}
+
+/** A port where a "direct" connection is accepted, counted and dropped: a blocked direct route. */
+export async function startBlockedDirect() {
+  const sockets = [];
+  const server = net.createServer((s) => { sockets.push(s); s.on("error", () => {}); s.destroy(); });
+  const port = await listen(server);
+  return { port, get connections() { return sockets.length; }, close: () => server.close() };
+}
+
+/** A loopback port with nothing listening on it. */
+export async function closedPort() {
+  const server = net.createServer();
+  const port = await listen(server);
+  await new Promise((r) => server.close(r));
+  return port;
 }
