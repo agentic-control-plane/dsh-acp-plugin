@@ -2,12 +2,13 @@
 // company CA file when configured, the bare platform fetch when not.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, symlinkSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  parseProxy, noProxyMatch, readNetworkFile, resolveNetwork, routeFor, acpFetch,
+  parseProxy, noProxyMatch, readNetworkFile, resolveNetwork, routeFor, acpFetch, loadNetwork,
 } from "../index.js";
 import { CERT, NO_CERT_REASON, startTlsGateway, startConnectProxy } from "./_net-stubs.mjs";
 
@@ -79,21 +80,73 @@ test("3. NO_PROXY skips the proxy but still trusts caFile", needsCert, async () 
   } finally { gw.close(); proxy.close(); }
 });
 
-test("4. a proxy refusal (407) is reported and nothing else is tried", needsCert, async () => {
+test("4. a proxy refusal (407) falls back to a direct connection", needsCert, async () => {
   const gw = await startTlsGateway();
   const proxy = await startConnectProxy();
   proxy.status = 407;
   try {
-    const before = gw.seen.length;
+    const res = await acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: {}, dir: dirWith({ proxy: proxy.url, caFile: CERT }) });
+    assert.equal(res.status, 200);
+    assert.equal(proxy.connects.length, 1, "the proxy was asked once");
+    assert.equal(gw.seen.length, 1, "the request arrived directly");
+  } finally { gw.close(); proxy.close(); }
+});
+
+test("4b. a proxy refusal (403) with no direct route names the proxy and both failures", needsCert, async () => {
+  const proxy = await startConnectProxy();
+  proxy.status = 403;
+  try {
     await assert.rejects(
-      acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: {}, dir: dirWith({ proxy: proxy.url, caFile: CERT }) }),
+      acpFetch("https://127.0.0.1:1/govern/tool-use", makeInit(), { env: {}, dir: dirWith({ proxy: proxy.url, caFile: CERT }) }),
       (err) => {
-        assert.match(err.message, /proxy 127\.0\.0\.1:\d+ refused the connection \(HTTP 407\)/);
+        assert.match(err.message, /proxy 127\.0\.0\.1:\d+ refused the connection \(HTTP 403\); direct connection also failed/);
+        assert.equal(err.httpStatus, undefined, "a proxy refusal is never an answer from ACP");
+        assert.doesNotMatch(err.message, /gsk_test/);
         return true;
       },
     );
-    assert.equal(gw.seen.length, before);
-  } finally { gw.close(); proxy.close(); }
+    assert.equal(proxy.connects.length, 1);
+  } finally { proxy.close(); }
+});
+
+test("13. a caFile over the size cap is not read", needsCert, async () => {
+  const gw = await startTlsGateway();
+  try {
+    // The real certificate, padded past 4 MB: trusted only if the file were read.
+    const big = join(emptyDir(), "big.pem");
+    writeFileSync(big, readFileSync(CERT, "utf8") + "\n".repeat(4 * 1024 * 1024 + 1));
+    await assert.rejects(
+      acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: {}, dir: dirWith({ proxy: null, caFile: big }) }),
+      /secure connection to localhost failed/,
+    );
+    // The same certificate at normal size is trusted, so the cap is what refused it.
+    const res = await acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: {}, dir: dirWith({ proxy: null, caFile: CERT }) });
+    assert.equal(res.status, 200);
+  } finally { gw.close(); }
+});
+
+test("14. a caFile that is a FIFO is never read: no hang, the CA is simply absent", { ...needsCert, skip: needsCert.skip || (process.platform === "win32" ? "no mkfifo" : false) }, async () => {
+  const gw = await startTlsGateway();
+  try {
+    const fifo = join(emptyDir(), "ca.pem");
+    execFileSync("mkfifo", [fifo]);
+    // A blocking read would hang this test; the stat guard skips it instead.
+    await assert.rejects(
+      acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: {}, dir: dirWith({ proxy: null, caFile: fifo }) }),
+      /secure connection to localhost failed/,
+    );
+  } finally { gw.close(); }
+});
+
+test("15. loadNetwork: a throwing home directory reads as not configured", () => {
+  const net = loadNetwork({}, () => { throw new Error("no home"); });
+  assert.deepEqual({ ...net }, { proxy: null, noProxy: "", caFile: null, extraCaFile: null });
+  assert.equal(routeFor("https://govern.agenticcontrolplane.com/govern/tool-use", net), null);
+  // A working home directory still resolves network.json.
+  const home = emptyDir();
+  mkdirSync(join(home, ".acp"));
+  writeFileSync(join(home, ".acp", "network.json"), JSON.stringify({ proxy: "http://127.0.0.1:8080", caFile: null }));
+  assert.equal(loadNetwork({}, () => home).proxy?.label, "127.0.0.1:8080");
 });
 
 test("5. an unreachable proxy falls back to a direct connection", needsCert, async () => {

@@ -23,7 +23,7 @@
  * @module @agenticcontrolplane/dsh
  */
 
-import { appendFileSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 
@@ -46,8 +46,24 @@ import { isAbsolute, join } from 'node:path'
 
 // How long the proxy gets to accept the CONNECT before the request goes
 // direct instead (a laptop that left the office network still has the
-// office proxy in network.json).
+// office proxy in network.json). A proxy that answers the CONNECT with a
+// refusal (407, 403, any non-2xx) also gets one direct attempt, inside the
+// same abort budget; a refusal from the proxy is never ACP's own answer.
 const NET_PROXY_CONNECT_MS = 1000;
+
+// A CA file larger than this is not read: a certificate bundle is far
+// smaller, and a synchronous read of a huge file or a device would stall
+// the whole dsh process.
+const NET_CA_MAX_BYTES = 4 * 1024 * 1024;
+
+// No proxy, no extra CA: the platform fetch, untouched.
+const NET_UNCONFIGURED = Object.freeze({ proxy: null, noProxy: "", caFile: null, extraCaFile: null });
+
+// resolveNetwork() for the plugin's load-once route. Any failure (a homedir()
+// that throws, say) reads as "not configured" and never fails the load.
+export function loadNetwork(env = process.env, home = homedir) {
+  try { return resolveNetwork(env, join(home(), ".acp")); } catch { return NET_UNCONFIGURED; }
+}
 
 function netAbortError() {
   const e = new Error("This operation was aborted");
@@ -155,7 +171,12 @@ async function netLoadCa(route) {
   const ca = [...tls.rootCertificates];
   for (const f of [route.extraCaFile, route.caFile]) {
     if (!f) continue;
-    try { ca.push(readFileSync(f, "utf8")); } catch { /* unreadable: keep the rest */ }
+    try {
+      // Regular files of bundle size only (symlinks followed): never a FIFO or device.
+      const st = statSync(f);
+      if (!st.isFile() || st.size > NET_CA_MAX_BYTES) continue;
+      ca.push(readFileSync(f, "utf8"));
+    } catch { /* unreadable: keep the rest */ }
   }
   return ca;
 }
@@ -186,7 +207,9 @@ function netProxyConnect(http, route, signal) {
     req.once("connect", (res, socket, head) => {
       if (res.statusCode < 200 || res.statusCode > 299) {
         socket.destroy();
-        finish(reject, new Error(`proxy ${route.proxy.label} refused the connection (HTTP ${res.statusCode})`));
+        const e = new Error(`proxy ${route.proxy.label} refused the connection (HTTP ${res.statusCode})`);
+        e.proxyRefused = true;
+        finish(reject, e);
         return;
       }
       if (head && head.length) socket.unshift(head);
@@ -289,9 +312,10 @@ export async function tunnelFetch(url, init = {}, route) {
     try {
       rawSocket = await netProxyConnect(http, route, signal);
     } catch (err) {
-      // The proxy answered with a refusal, or the caller gave up: report that.
-      // The proxy could not be reached at all: go direct (off the office network).
-      if (!err?.proxyUnreachable) throw err;
+      // The caller gave up: report that. The proxy could not be reached (off
+      // the office network) or refused the tunnel (it does not carry this
+      // host): go direct. If that fails too, the error names both.
+      if (!err?.proxyUnreachable && !err?.proxyRefused) throw err;
       proxyNote = err.message;
       if (!route.caFile) {
         try { return await fetch(url, init); }
@@ -481,7 +505,7 @@ export function apply(ctx, config = {}) {
 
   // Proxy and company CA, read once at load. Not per call: a session must not
   // be able to re-point its own policy checks by writing ~/.acp/network.json.
-  const net = resolveNetwork(process.env, join(homedir(), '.acp'))
+  const net = loadNetwork(process.env)
 
   // --- Session receipt bookkeeping. In-memory per session id; a stats
   // failure must never affect a call, so every touch is wrapped. ---

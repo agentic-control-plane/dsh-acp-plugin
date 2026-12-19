@@ -103,20 +103,55 @@ test("c. the post-call scan goes through the proxy too", needsCert, async () => 
   } finally { gw.close(); proxy.close(); }
 });
 
-test("d. a proxy refusal keeps the background tier blocked and names the proxy, never the key", needsCert, async () => {
+test("d. a proxy refusal with no direct route keeps the background tier blocked as unreachable and names the proxy, never the key", needsCert, async () => {
+  const proxy = await startConnectProxy();
+  proxy.status = 407;
+  try {
+    await withHome({ proxy: proxy.url, caFile: CERT }, async () => {
+      const decision = await mount({ base: "https://127.0.0.1:1" })["tools/pre-execute"](EXEC, async () => ({ kind: "allow" }));
+      assert.equal(decision.kind, "deny");
+      assert.ok(decision.reason.includes("Gateway unreachable (proxy 127.0.0.1:"), decision.reason);
+      assert.ok(decision.reason.includes("HTTP 407"), decision.reason);
+      assert.ok(decision.reason.includes("direct connection also failed"), decision.reason);
+      assert.ok(!decision.reason.includes("Key rejected"), decision.reason);
+      assert.ok(!decision.reason.includes("gsk_test"));
+    });
+  } finally { proxy.close(); }
+});
+
+test("d2. a proxy refusal (407): the policy check goes direct and is allowed", needsCert, async () => {
   const gw = await startTlsGateway();
   const proxy = await startConnectProxy();
   proxy.status = 407;
   try {
     await withHome({ proxy: proxy.url, caFile: CERT }, async () => {
-      const decision = await mount(gw)["tools/pre-execute"](EXEC, async () => ({ kind: "allow" }));
-      assert.equal(decision.kind, "deny");
-      assert.ok(decision.reason.includes("proxy 127.0.0.1:"), decision.reason);
-      assert.ok(decision.reason.includes("HTTP 407"), decision.reason);
-      assert.ok(!decision.reason.includes("gsk_test"));
-      assert.equal(gw.seen.length, 0);
+      let delegated = false;
+      const decision = await mount(gw)["tools/pre-execute"](EXEC, async () => { delegated = true; return { kind: "allow" }; });
+      assert.equal(decision.kind, "allow");
+      assert.ok(delegated);
+      assert.ok(proxy.connects.length >= 1, "the proxy was asked first");
+      assert.equal(gw.seen.length, 1, "the check arrived directly");
     });
   } finally { gw.close(); proxy.close(); }
+});
+
+test("d3. a proxy refusal (403) with no direct route: the interactive tier fails open as unreachable, not as a rejected key", needsCert, async () => {
+  const proxy = await startConnectProxy();
+  proxy.status = 403;
+  try {
+    await withHome({ proxy: proxy.url, caFile: CERT }, async () => {
+      const ctx = fakeCtx();
+      apply(ctx, { governBase: "https://127.0.0.1:1", token: "gsk_test", agentTier: "interactive" });
+      let delegated = false;
+      const decision = await ctx.listeners["tools/pre-execute"](EXEC, async () => { delegated = true; return { kind: "allow" }; });
+      assert.equal(decision.kind, "allow");
+      assert.ok(delegated);
+      const warn = ctx.warnings.join("\n");
+      assert.ok(warn.includes("UNGOVERNED: gateway unreachable (proxy 127.0.0.1:"), warn);
+      assert.ok(warn.includes("HTTP 403"), warn);
+      assert.ok(!warn.includes("KEY REJECTED"), warn);
+    });
+  } finally { proxy.close(); }
 });
 
 test("e. caFile only: allowed directly, the proxy sees nothing", needsCert, async () => {
