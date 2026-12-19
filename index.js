@@ -23,7 +23,7 @@
  * @module @agenticcontrolplane/dsh
  */
 
-import { appendFileSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 
@@ -43,13 +43,40 @@ import { isAbsolute, join } from 'node:path'
 // NODE_EXTRA_CA_CERTS is honoured by Node itself. When network.json names a
 // caFile, its certificates are trusted in addition to Node's roots (and the
 // NODE_EXTRA_CA_CERTS file, which Node drops once a custom list is passed).
+//
+// Proxy timing. The proxy gets NET_PROXY_CONNECT_MS to accept the TCP
+// connection (a laptop that left the office network still has the office
+// proxy in network.json, and fails here fast). Once connected, it may take
+// until NET_PROXY_ANSWER_SHARE of the caller's budget, counted from the start
+// of the request, to answer the CONNECT; the rest is left for one direct
+// attempt. A proxy that refuses the CONNECT (407, 403, any non-2xx) also gets
+// one direct attempt; a refusal from the proxy is never ACP's own answer. The
+// caller's abort signal still bounds everything.
+//
+// Failed-proxy memory. The plugin runs inside the long-lived dsh process, but
+// other ACP plugins on the machine share ~/.acp, so the memory is a small
+// file, ~/.acp/proxy-skip.json (owner-only, best-effort), read on every
+// routed call and never cached in the process. After a proxy failure, if ACP
+// itself answered the direct attempt (a 2xx, or an error whose body has
+// ACP's JSON shape), later calls skip that proxy and go direct for
+// NET_PROXY_SKIP_MS. Any other direct outcome ends the skip. A change to
+// network.json ends it too.
 
-// How long the proxy gets to accept the CONNECT before the request goes
-// direct instead (a laptop that left the office network still has the
-// office proxy in network.json). A proxy that answers the CONNECT with a
-// refusal (407, 403, any non-2xx) also gets one direct attempt, inside the
-// same abort budget; a refusal from the proxy is never ACP's own answer.
+// How long the proxy gets to accept the TCP connection before the request
+// goes direct instead.
 const NET_PROXY_CONNECT_MS = 1000;
+// Once connected, the proxy has until this share of the caller's budget
+// (from the start of the request) to answer the CONNECT.
+const NET_PROXY_ANSWER_SHARE = 0.5;
+// The budget assumed when a caller passes none: the plugin's default
+// per-request timeout.
+const NET_DEFAULT_BUDGET_MS = 4000;
+// After a proxy failure, when ACP answered the direct attempt, go direct for this long.
+const NET_PROXY_SKIP_MS = 60_000;
+const NET_SKIP_FILE = "proxy-skip.json";
+const NET_SKIP_MAX_BYTES = 4096;
+// An error body longer than this is not read for ACP's JSON shape.
+const NET_SHAPE_MAX_BYTES = 64 * 1024;
 
 // A CA file larger than this is not read: a certificate bundle is far
 // smaller, and a synchronous read of a huge file or a device would stall
@@ -139,7 +166,7 @@ function netPickEnv(env, names) {
   return "";
 }
 
-// -> { proxy: {host,port,auth,label} | null, noProxy, caFile, extraCaFile }
+// -> { proxy: {host,port,auth,label} | null, noProxy, caFile, extraCaFile, dir }
 export function resolveNetwork(env = process.env, dir = join(homedir(), ".acp")) {
   const file = readNetworkFile(dir);
   return {
@@ -147,11 +174,12 @@ export function resolveNetwork(env = process.env, dir = join(homedir(), ".acp"))
     noProxy: netPickEnv(env, ["NO_PROXY", "no_proxy"]),
     caFile: file.caFile,
     extraCaFile: netPickEnv(env, ["NODE_EXTRA_CA_CERTS"]) || null,
+    dir,
   };
 }
 
 // null = use the platform fetch exactly as before. Otherwise the route for
-// this URL: { proxy | null, caFile | null, extraCaFile, host, port, path }.
+// this URL: { proxy | null, caFile | null, extraCaFile, host, port, path, dir }.
 export function routeFor(url, net) {
   let u;
   try { u = new URL(String(url)); } catch { return null; }
@@ -162,6 +190,7 @@ export function routeFor(url, net) {
   return {
     proxy, caFile: net.caFile ?? null, extraCaFile: net.extraCaFile ?? null,
     host: netBareHost(u.hostname), port, path: `${u.pathname}${u.search}`,
+    dir: net.dir ?? null,
   };
 }
 
@@ -181,7 +210,105 @@ async function netLoadCa(route) {
   return ca;
 }
 
-function netProxyConnect(http, route, signal) {
+// Identifies the network.json in force: a skip recorded under another one
+// does not apply.
+function netFileKey(dir) {
+  try {
+    const s = lstatSync(join(dir, "network.json"));
+    return `${s.mtimeMs}:${s.size}:${s.ino}`;
+  } catch {
+    return "none";
+  }
+}
+
+// True when the proxy-skip file says to go direct past `label` at time `now`.
+// Only a small regular file is read (no symlink, FIFO or device). Read on
+// every call: another process may have started or ended the skip. Never throws.
+function netSkipActive(dir, label, now) {
+  if (!dir) return false;
+  let fd = null;
+  try {
+    const p = join(dir, NET_SKIP_FILE);
+    if (!lstatSync(p).isFile()) return false;
+    fd = openSync(p, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > NET_SKIP_MAX_BYTES) return false;
+    const j = JSON.parse(readFileSync(fd, "utf8"));
+    return !!j && j.proxy === label && j.network === netFileKey(dir) &&
+      typeof j.until === "number" && now < j.until && j.until - now <= NET_PROXY_SKIP_MS;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) try { closeSync(fd); } catch { /* already closed */ }
+  }
+}
+
+// Records the skip, owner-only. Written to a new temp file in the same
+// directory (O_EXCL, so nothing planted there is opened) and renamed over
+// the target, so a link at the target is replaced, never written through.
+// Best-effort: a failure leaves no skip and removes the temp file. Never throws.
+function netSkipStart(dir, label, now) {
+  if (!dir) return;
+  let fd = null;
+  let tmp = null;
+  try {
+    tmp = join(dir, `${NET_SKIP_FILE}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`);
+    fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+    try { fchmodSync(fd, 0o600); } catch { /* best-effort */ }
+    writeSync(fd, JSON.stringify({ proxy: label, until: now + NET_PROXY_SKIP_MS, network: netFileKey(dir) }));
+    closeSync(fd);
+    fd = null;
+    renameSync(tmp, join(dir, NET_SKIP_FILE));
+    tmp = null;
+  } catch {
+    /* best-effort */
+  } finally {
+    if (fd !== null) try { closeSync(fd); } catch { /* already closed */ }
+    if (tmp !== null) try { unlinkSync(tmp); } catch { /* never created */ }
+  }
+}
+
+function netSkipEnd(dir) {
+  if (!dir) return;
+  try { unlinkSync(join(dir, NET_SKIP_FILE)); } catch { /* none to end */ }
+}
+
+// True when a direct answer came from ACP: a 2xx, or a body that is a JSON
+// object with `ok` false or a string `reason`, `error` or `code`. Reads at
+// most NET_SHAPE_MAX_BYTES of a clone (more = not ACP's), so the caller
+// still gets the whole body. Never throws.
+async function netFromAcp(res) {
+  if (res.ok) return true;
+  let reader = null;
+  try {
+    if (Number(res.headers.get("content-length")) > NET_SHAPE_MAX_BYTES) return false;
+    const body = res.clone().body;
+    if (!body) return false;
+    reader = body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > NET_SHAPE_MAX_BYTES) return false;
+      chunks.push(value);
+    }
+    reader = null;
+    const j = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    return !!j && typeof j === "object" && !Array.isArray(j) &&
+      (j.ok === false || ["reason", "error", "code"].some((k) => typeof j[k] === "string"));
+  } catch {
+    return false;
+  } finally {
+    // Stop reading the clone; the caller's copy is unaffected.
+    if (reader) reader.cancel().catch(() => {});
+  }
+}
+
+// Resolves to the tunnel socket once the proxy answers 2xx. `answerBy` is the
+// clock time by which the CONNECT must be answered.
+function netProxyConnect(http, route, signal, answerBy) {
   return new Promise((resolve, reject) => {
     const target = `${route.host.includes(":") ? `[${route.host}]` : route.host}:${route.port}`;
     const req = http.request({
@@ -189,6 +316,7 @@ function netProxyConnect(http, route, signal) {
       headers: { Host: target, ...(route.proxy.auth ? { "Proxy-Authorization": route.proxy.auth } : {}) },
     });
     let done = false;
+    let timer = null;
     const finish = (fn, v) => {
       if (done) return;
       done = true;
@@ -197,12 +325,20 @@ function netProxyConnect(http, route, signal) {
       fn(v);
     };
     const onAbort = () => { req.destroy(); finish(reject, netAbortError()); };
-    const timer = setTimeout(() => {
+    const giveUp = (what) => {
       req.destroy();
-      const e = new Error(`proxy ${route.proxy.label} did not answer`);
+      const e = new Error(`proxy ${route.proxy.label} ${what}`);
       e.proxyUnreachable = true;
       finish(reject, e);
-    }, NET_PROXY_CONNECT_MS);
+    };
+    timer = setTimeout(() => giveUp("did not accept the connection"), Math.max(0, Math.min(NET_PROXY_CONNECT_MS, answerBy - Date.now())));
+    req.once("socket", (s) => {
+      s.once("connect", () => {
+        if (done) return;
+        clearTimeout(timer);
+        timer = setTimeout(() => giveUp("did not answer"), Math.max(0, answerBy - Date.now()));
+      });
+    });
     signal?.addEventListener("abort", onAbort, { once: true });
     req.once("connect", (res, socket, head) => {
       if (res.statusCode < 200 || res.statusCode > 299) {
@@ -301,61 +437,92 @@ function netRequest(http, socket, init, route, signal) {
 // fetch-shaped: resolves to a real Response; rejects with an Error whose
 // message says which hop failed, or with name "AbortError" when init.signal fires.
 // Supports what the hook uses: method, headers, a string body, signal.
-export async function tunnelFetch(url, init = {}, route) {
+// `opts.budgetMs` is the caller's total time limit for this request (its
+// abort timer), which sets the proxy's answer window; `opts.now` is the
+// clock for the proxy-skip memory (tests).
+export async function tunnelFetch(url, init = {}, route, opts = {}) {
+  const startedAt = Date.now();
+  const budgetMs = Number(opts?.budgetMs) > 0 ? Number(opts.budgetMs) : NET_DEFAULT_BUDGET_MS;
+  const now = typeof opts?.now === "function" ? opts.now : Date.now;
   const signal = init.signal;
   if (signal?.aborted) throw netAbortError();
   const [http, tls, net] = await Promise.all([import("node:http"), import("node:tls"), import("node:net")]);
   const ca = await netLoadCa(route);
+  // Aborted while the modules or the CA file loaded: no listener saw it.
+  if (signal?.aborted) throw netAbortError();
   let rawSocket = null;
   let proxyNote = "";
+  let skipping = false;
   if (route.proxy) {
-    try {
-      rawSocket = await netProxyConnect(http, route, signal);
-    } catch (err) {
-      // The caller gave up: report that. The proxy could not be reached (off
-      // the office network) or refused the tunnel (it does not carry this
-      // host): go direct. If that fails too, the error names both.
-      if (!err?.proxyUnreachable && !err?.proxyRefused) throw err;
-      proxyNote = err.message;
-      if (!route.caFile) {
-        try { return await fetch(url, init); }
-        catch (direct) {
-          if (direct?.name === "AbortError" || direct?.name === "TimeoutError") throw direct;
-          throw new Error(`${proxyNote}; direct connection also failed (${direct?.cause?.code || direct?.message || "error"})`);
-        }
+    if (netSkipActive(route.dir, route.proxy.label, now())) {
+      skipping = true;
+      proxyNote = `proxy ${route.proxy.label} failed recently and is skipped`;
+    } else {
+      try {
+        const answerMs = Math.min(budgetMs, Math.max(NET_PROXY_CONNECT_MS, budgetMs * NET_PROXY_ANSWER_SHARE));
+        rawSocket = await netProxyConnect(http, route, signal, startedAt + answerMs);
+      } catch (err) {
+        // The caller gave up: report that. The proxy could not be reached (off
+        // the office network), did not answer in time, or refused the tunnel
+        // (it does not carry this host): go direct once with what is left of
+        // the budget. If that fails too, the error names both.
+        if (!err?.proxyUnreachable && !err?.proxyRefused) throw err;
+        proxyNote = err.message;
       }
     }
   }
-  try {
+  if (!proxyNote) {
     const socket = await netTlsConnect(tls, net.isIP, route, rawSocket, ca, signal);
     return await netRequest(http, socket, init, route, signal);
-  } catch (err) {
-    if (proxyNote && err?.name !== "AbortError") throw new Error(`${proxyNote}; direct connection also failed (${err?.message || "error"})`);
-    throw err;
   }
+  // One direct attempt after a proxy failure (or while the proxy is skipped).
+  let res;
+  try {
+    res = route.caFile
+      ? await netRequest(http, await netTlsConnect(tls, net.isIP, route, null, ca, signal), init, route, signal)
+      : await fetch(url, init);
+  } catch (direct) {
+    netSkipEnd(route.dir);
+    if (direct?.name === "AbortError" || direct?.name === "TimeoutError") throw direct;
+    throw new Error(`${proxyNote}; direct connection also failed (${direct?.cause?.code || direct?.message || "error"})`);
+  }
+  // Skip the proxy only once ACP itself has answered directly; any other
+  // answer ends a skip, so the next call tries the proxy again.
+  const fromAcp = await netFromAcp(res);
+  if (!fromAcp) netSkipEnd(route.dir);
+  else if (!skipping) netSkipStart(route.dir, route.proxy.label, now());
+  // Off the proxy, a 401/403 that is not ACP's may be a firewall's block
+  // page, not ACP rejecting the key: report it as a failed connection.
+  if ((res.status === 401 || res.status === 403) && !fromAcp) {
+    throw new Error(`${proxyNote}; direct connection got HTTP ${res.status} that is not from ACP`);
+  }
+  return res;
 }
 
 // Drop-in for fetch(url, init) on every call to ACP. `opts.net` is a result of
 // resolveNetwork() the caller fixed earlier; `opts.env` / `opts.dir` are for
 // callers that carry their own environment or ~/.acp location, and tests.
+// `opts.budgetMs` is the caller's time limit for the request (see
+// tunnelFetch); `opts.now` is for tests.
 let netCached;
 export function acpFetch(url, init, opts) {
   let route = null;
   try {
+    const own = opts && (opts.env !== undefined || opts.dir !== undefined);
     const net = opts?.net
-      ?? (opts ? resolveNetwork(opts.env ?? process.env, opts.dir ?? join(homedir(), ".acp")) : (netCached ??= resolveNetwork()));
+      ?? (own ? resolveNetwork(opts.env ?? process.env, opts.dir ?? join(homedir(), ".acp")) : (netCached ??= resolveNetwork()));
     route = routeFor(url, net);
   } catch {
     route = null;
   }
   if (!route) return fetch(url, init);
-  return tunnelFetch(url, init, route);
+  return tunnelFetch(url, init, route, opts);
 }
 // acp-net:end
 
 export const name = 'acp'
 
-export const PLUGIN_VERSION = '0.2.0'
+export const PLUGIN_VERSION = '0.2.1'
 
 /**
  * Session-receipt contract (gatewaystack-connect#606, same one line as the
@@ -544,15 +711,17 @@ export function apply(ctx, config = {}) {
 
   async function post(path, payload, signal) {
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), config.timeoutMs ?? CHECK_TIMEOUT_MS)
+    const budgetMs = config.timeoutMs ?? CHECK_TIMEOUT_MS
+    const timer = setTimeout(() => controller.abort(), budgetMs)
     const abort = () => controller.abort()
     signal?.addEventListener('abort', abort, { once: true })
     try {
       // Through the configured proxy / company CA when there is one, otherwise
-      // the bare fetch. The route was fixed when the plugin loaded.
+      // the bare fetch. The route was fixed when the plugin loaded; the
+      // budget (this request's abort timer) sets the proxy's answer window.
       const res = await acpFetch(`${govern}${path}`, {
         method: 'POST', headers, body: JSON.stringify(payload), signal: controller.signal,
-      }, { net })
+      }, { net, budgetMs })
       if (!res.ok) {
         // Tagged so the pre-execute retry can tell "the server answered with
         // a status" from "the request never landed". Re-rolling a 429 would
@@ -612,6 +781,9 @@ export function apply(ctx, config = {}) {
   // stays blocked), but the message names the cause and the fix. A 401 with
   // `code: "workspace_deleted"` says once per session how to remove ACP, then
   // proceeds silently. (gatewaystack-connect#1693, from claude-code-acp-plugin 0.29.3.)
+  // One exception, decided in the network block: on the direct attempt after
+  // a proxy failure, a 401/403 whose body is not ACP's (a firewall's block
+  // page) arrives here as a transport error, so it reads as unreachable.
   function keyRejected(exec, next, status, code) {
     const tier = resolveTier()
     const deleted = code === 'workspace_deleted'
