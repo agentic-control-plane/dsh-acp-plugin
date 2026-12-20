@@ -218,6 +218,43 @@ test('7. a 503 on a never-connected machine proceeds with the notice', async () 
   } finally { gw.close() }
 })
 
+test('7b. a 404, 407 or 429 on a never-connected machine proceeds with the notice', async () => {
+  for (const status of [404, 407, 429]) {
+    home = mkdtempSync(join(tmpdir(), 'acp-dsh-never-'))
+    process.env.HOME = home
+    const gw = await answeringGateway(status, { error: 'x' })
+    try {
+      const { decision, ran, warnings } = await call(gw.base)
+      assert.equal(ran, true, String(status))
+      assert.equal(decision.kind, 'allow')
+      assert.equal(warnings.length, 1)
+      assert.match(warnings[0], /^\[ACP\] This machine isn't protected yet/)
+      assert.equal(existsSync(acp('first-contact')), false)
+      assert.equal(lapseLines()[0].posture, 'never-connected')
+    } finally { gw.close() }
+  }
+})
+
+test('7c. a 200 HTML page (captive portal) on a never-connected machine proceeds with the notice', async () => {
+  const server = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end('<html><body>Sign in to the network</body></html>')
+    })
+  })
+  const gw = await listen(server)
+  try {
+    const { decision, ran, warnings } = await call(gw.base)
+    assert.equal(ran, true)
+    assert.equal(decision.kind, 'allow')
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0], /^\[ACP\] This machine isn't protected yet/)
+    assert.equal(existsSync(acp('first-contact')), false)
+    assert.equal(lapseLines()[0].posture, 'never-connected')
+  } finally { gw.close() }
+})
+
 test('8. the operator chose to fail closed: a never-connected background tier is denied', async () => {
   const gw = await deadGateway()
   try {
@@ -330,16 +367,14 @@ test('notProtectedMessage: exact text, with the certificate hint only for a cert
   assert.equal(
     notProtectedMessage('fetch failed: ECONNREFUSED'),
     "[ACP] This machine isn't protected yet: ACP has never been reached from here (fetch failed: ECONNREFUSED). "
-    + 'This call ran without a policy check and was not recorded. '
-    + 'Check that your network allows https://govern.agenticcontrolplane.com (a proxy or firewall may be blocking it), then re-run the installer. '
-    + 'Unchecked calls are listed in ~/.acp/lapse.log.',
+    + 'This call was not checked by ACP; it is listed in ~/.acp/lapse.log. '
+    + 'Check that your network allows https://govern.agenticcontrolplane.com (a proxy or firewall may be blocking it), then re-run the installer.',
   )
   assert.equal(
     notProtectedMessage('fetch failed: SELF_SIGNED_CERT_IN_CHAIN'),
     "[ACP] This machine isn't protected yet: ACP has never been reached from here (fetch failed: SELF_SIGNED_CERT_IN_CHAIN). "
-    + 'This call ran without a policy check and was not recorded. '
+    + 'This call was not checked by ACP; it is listed in ~/.acp/lapse.log. '
     + 'Check that your network allows https://govern.agenticcontrolplane.com (a proxy or firewall may be blocking it), then re-run the installer. '
-    + "The certificate was not trusted, which usually means a company proxy inspects HTTPS: re-running the installer lets it pick up your company's certificate. "
-    + 'Unchecked calls are listed in ~/.acp/lapse.log.',
+    + "The certificate was not trusted, which usually means a company proxy inspects HTTPS: re-running the installer lets it pick up your company's certificate.",
   )
 })

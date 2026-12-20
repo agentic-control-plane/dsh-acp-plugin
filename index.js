@@ -637,10 +637,9 @@ function operatorFailClosed(dir, env = process.env) {
 export function notProtectedMessage(detail) {
   const cert = /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|certificate/i.test(String(detail))
   return `[ACP] This machine isn't protected yet: ACP has never been reached from here (${detail}). `
-    + 'This call ran without a policy check and was not recorded. '
-    + 'Check that your network allows https://govern.agenticcontrolplane.com (a proxy or firewall may be blocking it), then re-run the installer. '
-    + (cert ? "The certificate was not trusted, which usually means a company proxy inspects HTTPS: re-running the installer lets it pick up your company's certificate. " : '')
-    + 'Unchecked calls are listed in ~/.acp/lapse.log.'
+    + 'This call was not checked by ACP; it is listed in ~/.acp/lapse.log. '
+    + 'Check that your network allows https://govern.agenticcontrolplane.com (a proxy or firewall may be blocking it), then re-run the installer.'
+    + (cert ? " The certificate was not trusted, which usually means a company proxy inspects HTTPS: re-running the installer lets it pick up your company's certificate." : '')
 }
 
 /**
