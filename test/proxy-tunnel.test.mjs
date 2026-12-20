@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { apply } from "../index.js";
-import { CERT, NO_CERT_REASON, startTlsGateway, startConnectProxy } from "./_net-stubs.mjs";
+import { CERT, NO_CERT_REASON, startTlsGateway, startConnectProxy, startBlockedDirect } from "./_net-stubs.mjs";
 
 const needsCert = { skip: CERT ? false : NO_CERT_REASON };
 
@@ -156,6 +156,70 @@ test("d3. a proxy refusal (403) with no direct route: the interactive tier fails
       assert.ok(!warn.includes("KEY REJECTED"), warn);
     });
   } finally { proxy.close(); }
+});
+
+test("d4. proxy refused, and ACP rejects the key on the direct attempt: the key-rejected outcome", needsCert, async () => {
+  const gw = await startTlsGateway(() => ({ status: 401, json: { ok: false, reason: "unauthenticated" } }));
+  const proxy = await startConnectProxy();
+  proxy.status = 407;
+  try {
+    await withHome({ proxy: proxy.url, caFile: CERT }, async () => {
+      const decision = await mount(gw)["tools/pre-execute"](EXEC, async () => ({ kind: "allow" }));
+      assert.equal(decision.kind, "deny");
+      assert.match(decision.reason, /Key rejected \(HTTP 401\)/);
+      assert.equal(gw.seen.length, 1, "the check arrived directly, and an HTTP answer is not retried");
+    });
+  } finally { gw.close(); proxy.close(); }
+});
+
+for (const status of [401, 403]) {
+  test(`d5. proxy refused, and a ${status} block page on the direct attempt: the unreachable outcome, not a rejected key`, needsCert, async () => {
+    const gw = await startTlsGateway(() => ({ status, raw: "<html>Blocked by your network administrator</html>", type: "text/html" }));
+    const proxy = await startConnectProxy();
+    proxy.status = 407;
+    try {
+      await withHome({ proxy: proxy.url, caFile: CERT }, async () => {
+        const decision = await mount(gw)["tools/pre-execute"](EXEC, async () => ({ kind: "allow" }));
+        assert.equal(decision.kind, "deny");
+        assert.match(decision.reason, /Gateway unreachable/);
+        assert.match(decision.reason, new RegExp(`direct connection got HTTP ${status} that is not from ACP`));
+        assert.doesNotMatch(decision.reason, /Key rejected/);
+        assert.ok(!decision.reason.includes("gsk_test"), "the key is never in the reason");
+      });
+    } finally { gw.close(); proxy.close(); }
+  });
+}
+
+test("d6. through a working proxy (the normal path), a 401 without ACP's body is still the key-rejected outcome, as before", needsCert, async () => {
+  const gw = await startTlsGateway(() => ({ status: 401, raw: "", type: "text/plain" }));
+  const proxy = await startConnectProxy();
+  try {
+    await withHome({ proxy: proxy.url, caFile: CERT }, async () => {
+      const decision = await mount(gw)["tools/pre-execute"](EXEC, async () => ({ kind: "allow" }));
+      assert.equal(decision.kind, "deny");
+      assert.match(decision.reason, /Key rejected \(HTTP 401\)/);
+      assert.ok(proxy.connects.length >= 1, "the check went through the proxy");
+    });
+  } finally { gw.close(); proxy.close(); }
+});
+
+test("d7. the policy check passes its own timeout as the budget: a 7 s timeout gives the proxy 3.5 s to answer", { ...needsCert, timeout: 20000 }, async () => {
+  const gw = await startTlsGateway();
+  const proxy = await startConnectProxy();
+  const blocked = await startBlockedDirect();
+  // Answered after 2.6 s: inside a 3.5 s window, outside the 2 s window of the default 4 s budget.
+  proxy.delayMs = 2600;
+  proxy.upstreamPort = gw.port;
+  try {
+    await withHome({ proxy: proxy.url, caFile: CERT }, async () => {
+      const ctx = fakeCtx();
+      apply(ctx, { governBase: `https://localhost:${blocked.port}`, token: "gsk_test", agentTier: "background", timeoutMs: 7000 });
+      const decision = await ctx.listeners["tools/pre-execute"](EXEC, async () => ({ kind: "allow" }));
+      assert.equal(decision.kind, "allow", decision.reason);
+      assert.equal(proxy.connects.length, 1);
+      assert.equal(blocked.connections, 0, "nothing went direct");
+    });
+  } finally { gw.close(); proxy.close(); blocked.close(); }
 });
 
 test("e. caFile only: allowed directly, the proxy sees nothing", needsCert, async () => {
