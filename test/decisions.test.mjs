@@ -1,8 +1,11 @@
 // Decision mapping + fail posture (gatewaystack-connect#385: interactive
 // fails open LOUDLY, unattended fails closed; policy denies unaffected).
-import { test } from 'node:test'
+import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { apply, setTerminalForTest } from '../index.js'
 
 // The attended claim is false on a CI run or without a terminal; these tests
@@ -10,6 +13,14 @@ import { apply, setTerminalForTest } from '../index.js'
 // decide them. (Own process per file.)
 delete process.env.CI
 setTerminalForTest(true)
+
+// The outage posture below is the one for a machine that has reached ACP
+// before: HOME is a temp dir holding .acp/first-contact (never the real ~/.acp).
+const savedHome = process.env.HOME
+process.env.HOME = mkdtempSync(join(tmpdir(), 'acp-dsh-decisions-'))
+mkdirSync(join(process.env.HOME, '.acp'), { recursive: true })
+writeFileSync(join(process.env.HOME, '.acp', 'first-contact'), '{"at":"2026-01-01T00:00:00.000Z","client":"test/0"}\n')
+after(() => { process.env.HOME = savedHome })
 
 /** Minimal Cordis-shaped ctx that captures listeners and log lines. */
 function fakeCtx({ approval } = {}) {

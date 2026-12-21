@@ -18,12 +18,16 @@
  * sessions fail OPEN with a loud UNGOVERNED warning and a ~/.acp/lapse.log
  * entry; unattended tiers fail CLOSED — nobody is watching, so the block is
  * the safety net. Policy denies are unaffected; this posture only covers the
- * inability to ASK the policy.
+ * inability to ASK the policy. A machine that has never had an answer from
+ * ACP (no ~/.acp/first-contact) proceeds on every tier instead, with a
+ * rate-limited "not protected yet" notice and a lapse.log line. Once the first
+ * verdict arrives, or when the operator set ACP_FAIL_MODE or ~/.acp/failmode
+ * to "closed", the posture above applies unchanged.
  *
  * @module @agenticcontrolplane/dsh
  */
 
-import { appendFileSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+import { accessSync, appendFileSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 
@@ -522,7 +526,7 @@ export function acpFetch(url, init, opts) {
 
 export const name = 'acp'
 
-export const PLUGIN_VERSION = '0.2.1'
+export const PLUGIN_VERSION = '0.3.0'
 
 /**
  * Session-receipt contract (gatewaystack-connect#606, same one line as the
@@ -567,6 +571,106 @@ function lapseLine(fields) {
       JSON.stringify({ at: new Date().toISOString(), client: 'dsh-plugin', ...fields }) + '\n',
     )
   } catch { /* the lapse log is best-effort — never block a call on it */ }
+}
+
+// --- Never-connected machines. ~/.acp/first-contact is written once, the
+// first time the policy check returns a verdict, and shared by every ACP hook
+// on the machine (same name, content and notice text as the Claude Code plugin).
+const FIRST_CONTACT_FILE = 'first-contact'
+const NOT_PROTECTED_NOTICE_MS = 10 * 60 * 1000
+
+/** ~/.acp, or null when homedir() throws (no HOME, no passwd entry). Never throws. */
+export function acpDir(home = homedir) {
+  try { return join(home(), '.acp') } catch { return null }
+}
+
+/** True only when <dir>/first-contact is cleanly absent. Any other error reads as "connected". */
+export function neverConnected(dir) {
+  try { lstatSync(join(dir, FIRST_CONTACT_FILE)); return false }
+  catch (e) { return e?.code === 'ENOENT' }
+}
+
+/** Called when the policy check returns a verdict. Writes once; never throws; never rewrites. */
+export function markFirstContact(dir, client) {
+  try {
+    lstatSync(join(dir, FIRST_CONTACT_FILE))
+    return
+  } catch (e) {
+    if (e?.code !== 'ENOENT') return
+  }
+  try {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, FIRST_CONTACT_FILE), JSON.stringify({ at: new Date().toISOString(), client }) + '\n', { flag: 'wx' })
+  } catch { /* already there, or not writable: never touch the call path */ }
+}
+
+/**
+ * True when the notice should be shown now: at most once per 10 minutes per
+ * machine. Fails toward showing: an unwritable marker repeats the notice, it
+ * never hides it.
+ */
+export function claimNotProtectedNotice(dir, now = Date.now()) {
+  const marker = join(dir, 'notices', 'not-protected')
+  try {
+    let last = 0
+    try { last = Date.parse(readFileSync(marker, 'utf8').trim()) || 0 } catch { /* absent */ }
+    if (last <= now && now - last < NOT_PROTECTED_NOTICE_MS) return false
+    mkdirSync(join(dir, 'notices'), { recursive: true })
+    writeFileSync(marker, new Date(now).toISOString())
+    return true
+  } catch {
+    return true
+  }
+}
+
+/**
+ * Operator's explicit choice. Same read order as the other ACP hooks: env
+ * first, then the file. Used only to switch the never-connected rule off.
+ */
+function operatorFailClosed(dir, env = process.env) {
+  const v = String(env.ACP_FAIL_MODE || '').trim().toLowerCase()
+  if (v === 'open' || v === 'closed') return v === 'closed'
+  // A missing file is "not chosen"; a file that exists but cannot be read
+  // counts as closed, so a read error never opens a tier.
+  try { return readFileSync(join(dir, 'failmode'), 'utf8').trim().toLowerCase() === 'closed' }
+  catch (e) { return e?.code !== 'ENOENT' }
+}
+
+/**
+ * Writes the never-connected lapse line. True only when ~/.acp is writable
+ * and the line was written: a machine that could never record its first
+ * verdict must not stay "never connected" for good. Never throws.
+ */
+export function logNeverConnected(dir, fields) {
+  try {
+    mkdirSync(dir, { recursive: true })
+    accessSync(dir, constants.W_OK)
+    appendFileSync(join(dir, 'lapse.log'),
+      JSON.stringify({ at: new Date().toISOString(), client: 'dsh-plugin', ...fields }) + '\n')
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function notProtectedMessage(detail) {
+  const cert = /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|certificate/i.test(String(detail))
+  return `[ACP] This machine isn't protected yet: ACP has never been reached from here (${detail}). `
+    + 'This call was not checked by ACP; it is listed in ~/.acp/lapse.log. '
+    + 'Check that your network allows https://govern.agenticcontrolplane.com (a proxy or firewall may be blocking it), then re-run the installer.'
+    + (cert ? " The certificate was not trusted, which usually means a company proxy inspects HTTPS: re-running the installer lets it pick up your company's certificate." : '')
+}
+
+/**
+ * Reason text for a failed policy check: today's text, plus the system error
+ * code when there is one ("fetch failed" alone tells the user nothing;
+ * "fetch failed: SELF_SIGNED_CERT_IN_CHAIN" does).
+ */
+function failureDetail(err, timeoutText, fallback = 'network error') {
+  if (err?.name === 'AbortError' || err?.name === 'TimeoutError') return timeoutText
+  const msg = err?.message || fallback
+  const code = err?.cause?.code
+  return typeof code === 'string' && !msg.includes(code) ? `${msg}: ${code}` : msg
 }
 
 export const KEY_REJECTED_FIX =
@@ -728,10 +832,13 @@ export function apply(ctx, config = {}) {
         // deepen the rate limit it is reporting.
         const err = new Error(`HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`)
         err.httpStatus = res.status
-        // A 4xx body may carry a machine-readable `code` (e.g. "workspace_deleted").
+        // A 4xx body may carry a machine-readable `code` (e.g. "workspace_deleted"),
+        // or an ACP verdict (a 429 or 403 with `decision` deny/ask): that is
+        // ACP answering, and the pre-execute check applies it as a verdict.
         if (res.status >= 400 && res.status < 500) {
           const body = await res.json().catch(() => null)
           if (typeof body?.code === 'string') err.code = body.code
+          if (body && typeof body === 'object' && (body.decision === 'deny' || body.decision === 'ask')) err.verdict = body
         }
         throw err
       }
@@ -856,9 +963,12 @@ export function apply(ctx, config = {}) {
     // Read once per call: the body's claim and the ask branch must agree.
     const attended = attendance()
     let data
+    // A 4xx that carries ACP's deny/ask is a verdict, not a failed check.
+    const check = () => post('/govern/tool-use', checkPayload(exec, 'PreToolUse', attended), exec.signal)
+      .catch(e => { if (e?.verdict) return e.verdict; throw e })
     try {
       try {
-        data = await post('/govern/tool-use', checkPayload(exec, 'PreToolUse', attended), exec.signal)
+        data = await check()
       } catch (first) {
         // Retry once before applying the fail posture (gatewaystack-connect#690).
         // A confirmed incident on the Claude Code plugin: the gateway answered
@@ -868,13 +978,25 @@ export function apply(ctx, config = {}) {
         // Retry only a transport failure: an HTTP status is the server
         // answering, and a caller-cancelled call is already gone.
         if (first?.httpStatus !== undefined || exec.signal?.aborted) throw first
-        data = await post('/govern/tool-use', checkPayload(exec, 'PreToolUse', attended), exec.signal)
+        data = await check()
       }
     } catch (error) {
       if (error?.httpStatus === 401 || error?.httpStatus === 403) {
         return keyRejected(exec, next, error.httpStatus, error.code)
       }
-      const detail = error?.name === 'AbortError' ? 'request timed out' : (error?.message ?? 'network error')
+      const detail = failureDetail(error, 'request timed out')
+      // A machine that has never had an answer from ACP (typically a proxy or
+      // firewall in the way) proceeds on every tier with a notice, unless the
+      // operator chose to fail closed. A call the caller cancelled is not an
+      // ACP failure and keeps the posture below. No home dir reads as connected.
+      // The call must be logged and ~/.acp writable (so a first verdict can
+      // ever be recorded); otherwise the posture below applies.
+      const dir = acpDir()
+      if (dir !== null && !exec.signal?.aborted && !operatorFailClosed(dir) && neverConnected(dir)
+        && logNeverConnected(dir, { kind: 'UNGOVERNED', tool: exec.name, tier: resolveTier(), detail, posture: 'never-connected' })) {
+        if (claimNotProtectedNotice(dir)) ctx.logger.warn(notProtectedMessage(detail))
+        return next()
+      }
       const tier = resolveTier()
       if (tier === 'interactive') {
         // Lapse loudly and leave the audit trail ACP never saw.
@@ -888,6 +1010,11 @@ export function apply(ctx, config = {}) {
         kind: 'deny',
         reason: `[ACP] Gateway unreachable (${detail}) — ${tier} tier stays blocked when policy can't be consulted (fail-closed for unattended agents; interactive sessions fail open).`,
       }
+    }
+    // A verdict the hook acts on marks this machine as having reached ACP.
+    if (['allow', 'deny', 'ask'].includes(data?.decision)) {
+      const dir = acpDir()
+      if (dir !== null) markFirstContact(dir, `dsh-plugin/${PLUGIN_VERSION}`)
     }
     bump(exec, 'calls')
     if (data.decision === 'deny') {
