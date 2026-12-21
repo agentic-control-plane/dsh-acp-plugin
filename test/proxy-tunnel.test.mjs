@@ -2,7 +2,7 @@
 // ~/.acp/network.json; the fail posture is unchanged.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { apply } from "../index.js";
@@ -37,11 +37,11 @@ const ENV_KEYS = ["HOME", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"];
  * Run `fn` with HOME at a temp dir holding .acp/network.json (or none) and no proxy variables.
  * .acp/first-contact is present: the outage posture here is that of a machine that has reached ACP.
  */
-async function withHome(network, fn) {
+async function withHome(network, fn, { connected = true } = {}) {
   const saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
   const home = mkdtempSync(join(tmpdir(), "acp-home-"));
   mkdirSync(join(home, ".acp"), { recursive: true });
-  writeFileSync(join(home, ".acp", "first-contact"), '{"at":"2026-01-01T00:00:00.000Z","client":"test/0"}\n');
+  if (connected) writeFileSync(join(home, ".acp", "first-contact"), '{"at":"2026-01-01T00:00:00.000Z","client":"test/0"}\n');
   if (network) writeFileSync(join(home, ".acp", "network.json"), JSON.stringify({ source: "test", writtenAt: new Date().toISOString(), ...network }));
   for (const k of ENV_KEYS) delete process.env[k];
   process.env.HOME = home;
@@ -186,6 +186,26 @@ for (const status of [401, 403]) {
         assert.doesNotMatch(decision.reason, /Key rejected/);
         assert.ok(!decision.reason.includes("gsk_test"), "the key is never in the reason");
       });
+    } finally { gw.close(); proxy.close(); }
+  });
+
+  test(`d5b. never connected: proxy refused, and a ${status} block page on the direct attempt proceeds with the notice and is not a first contact`, needsCert, async () => {
+    const gw = await startTlsGateway(() => ({ status, raw: "<html>Blocked by your network administrator</html>", type: "text/html" }));
+    const proxy = await startConnectProxy();
+    proxy.status = 407;
+    try {
+      await withHome({ proxy: proxy.url, caFile: CERT }, async () => {
+        const ctx = fakeCtx();
+        apply(ctx, { governBase: gw.base, token: "gsk_test", agentTier: "background" });
+        let delegated = false;
+        const decision = await ctx.listeners["tools/pre-execute"](EXEC, async () => { delegated = true; return { kind: "allow" }; });
+        assert.equal(decision.kind, "allow");
+        assert.ok(delegated);
+        const warn = ctx.warnings.join("\n");
+        assert.ok(warn.includes("isn't protected yet"), warn);
+        assert.ok(!warn.includes("KEY REJECTED"), warn);
+        assert.equal(existsSync(join(process.env.HOME, ".acp", "first-contact")), false);
+      }, { connected: false });
     } finally { gw.close(); proxy.close(); }
   });
 }

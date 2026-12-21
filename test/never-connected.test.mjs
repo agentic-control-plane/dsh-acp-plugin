@@ -5,7 +5,7 @@
 import { test, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -252,6 +252,109 @@ test('7c. a 200 HTML page (captive portal) on a never-connected machine proceeds
     assert.match(warnings[0], /^\[ACP\] This machine isn't protected yet/)
     assert.equal(existsSync(acp('first-contact')), false)
     assert.equal(lapseLines()[0].posture, 'never-connected')
+  } finally { gw.close() }
+})
+
+test('7d. a 4xx carrying ACP deny on a never-connected machine is a verdict: applied, and first-contact written', async () => {
+  for (const status of [429, 403]) {
+    home = mkdtempSync(join(tmpdir(), 'acp-dsh-never-'))
+    process.env.HOME = home
+    const gw = await answeringGateway(status, { decision: 'deny', reason: 'rate limit reached' })
+    try {
+      const { decision, ran, warnings } = await call(gw.base)
+      assert.equal(ran, false, String(status))
+      assert.equal(decision.kind, 'deny')
+      assert.equal(decision.reason, '[ACP] Denied by policy: rate limit reached')
+      assert.equal(warnings.length, 0)
+      assert.ok(existsSync(acp('first-contact')), String(status))
+      assert.equal(lapseLines().length, 0)
+    } finally { gw.close() }
+  }
+})
+
+test('7e. a 4xx carrying ACP ask on a never-connected machine is a verdict: asked, and first-contact written', async () => {
+  const gw = await answeringGateway(429, { decision: 'ask', reason: 'needs a person' })
+  try {
+    const { decision, ran } = await call(gw.base, { ctx: fakeCtx({ approval: {} }), agentTier: 'interactive' })
+    assert.equal(ran, false)
+    assert.equal(decision.kind, 'ask')
+    assert.match(decision.reason, /needs a person/)
+    assert.ok(existsSync(acp('first-contact')))
+  } finally { gw.close() }
+})
+
+test('7f. a 4xx block page without a verdict is unchanged: 429 proceeds with the notice, 403 is key-rejected; no first-contact', async () => {
+  const page = status => listen(createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(status, { 'content-type': 'text/html' })
+      res.end('<html><body>Blocked by your network administrator</body></html>')
+    })
+  }))
+  const g429 = await page(429)
+  try {
+    const { decision, ran, warnings } = await call(g429.base)
+    assert.equal(ran, true)
+    assert.equal(decision.kind, 'allow')
+    assert.match(warnings[0], /^\[ACP\] This machine isn't protected yet/)
+    assert.equal(lapseLines()[0].posture, 'never-connected')
+    assert.equal(existsSync(acp('first-contact')), false)
+  } finally { g429.close() }
+  const g403 = await page(403)
+  try {
+    const { decision, ran } = await call(g403.base)
+    assert.equal(ran, false)
+    assert.match(decision.reason, /Key rejected \(HTTP 403\)/)
+    assert.equal(existsSync(acp('first-contact')), false)
+  } finally { g403.close() }
+})
+
+test('7g. never connected but ~/.acp is not writable: the background tier stays blocked as today', async t => {
+  if (process.getuid?.() === 0) { t.diagnostic('root ignores directory permissions; covered by the lapse.log case'); return }
+  mkdirSync(acp(), { recursive: true })
+  writeFileSync(acp('lapse.log'), '')
+  chmodSync(acp('lapse.log'), 0o666)
+  chmodSync(acp(), 0o555)
+  const gw = await deadGateway()
+  try {
+    const { decision, ran, warnings } = await call(gw.base)
+    assert.equal(ran, false)
+    assert.equal(decision.kind, 'deny')
+    assert.match(decision.reason, /stays blocked/)
+    assert.ok(!warnings.join('\n').includes("isn't protected yet"))
+  } finally { chmodSync(acp(), 0o755); gw.close() }
+})
+
+test('7h. never connected but the lapse line cannot be written: the background tier stays blocked as today', async () => {
+  mkdirSync(acp('lapse.log'), { recursive: true })
+  const gw = await deadGateway()
+  try {
+    const { decision, ran } = await call(gw.base)
+    assert.equal(ran, false)
+    assert.match(decision.reason, /stays blocked/)
+  } finally { gw.close() }
+})
+
+test('8c. an unreadable ~/.acp/failmode counts as closed; a missing one is open', async t => {
+  if (process.getuid?.() === 0) { t.diagnostic('root reads any file'); return }
+  mkdirSync(acp(), { recursive: true })
+  writeFileSync(acp('failmode'), 'open\n')
+  chmodSync(acp('failmode'), 0o000)
+  const gw = await deadGateway()
+  try {
+    const { decision, ran } = await call(gw.base)
+    assert.equal(ran, false)
+    assert.equal(decision.kind, 'deny')
+    assert.match(decision.reason, /stays blocked/)
+    assert.equal(lapseLines().length, 0)
+  } finally { chmodSync(acp('failmode'), 0o644) }
+  try {
+    const failmodeAsDir = mkdtempSync(join(tmpdir(), 'acp-dsh-never-'))
+    home = failmodeAsDir
+    process.env.HOME = home
+    mkdirSync(acp('failmode'), { recursive: true })
+    const { decision } = await call(gw.base)
+    assert.equal(decision.kind, 'deny', 'a failmode that is a directory (EISDIR) is closed too')
   } finally { gw.close() }
 })
 

@@ -27,7 +27,7 @@
  * @module @agenticcontrolplane/dsh
  */
 
-import { appendFileSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+import { accessSync, appendFileSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 
@@ -630,8 +630,27 @@ export function claimNotProtectedNotice(dir, now = Date.now()) {
 function operatorFailClosed(dir, env = process.env) {
   const v = String(env.ACP_FAIL_MODE || '').trim().toLowerCase()
   if (v === 'open' || v === 'closed') return v === 'closed'
+  // A missing file is "not chosen"; a file that exists but cannot be read
+  // counts as closed, so a read error never opens a tier.
   try { return readFileSync(join(dir, 'failmode'), 'utf8').trim().toLowerCase() === 'closed' }
-  catch { return false }
+  catch (e) { return e?.code !== 'ENOENT' }
+}
+
+/**
+ * Writes the never-connected lapse line. True only when ~/.acp is writable
+ * and the line was written: a machine that could never record its first
+ * verdict must not stay "never connected" for good. Never throws.
+ */
+export function logNeverConnected(dir, fields) {
+  try {
+    mkdirSync(dir, { recursive: true })
+    accessSync(dir, constants.W_OK)
+    appendFileSync(join(dir, 'lapse.log'),
+      JSON.stringify({ at: new Date().toISOString(), client: 'dsh-plugin', ...fields }) + '\n')
+    return true
+  } catch {
+    return false
+  }
 }
 
 export function notProtectedMessage(detail) {
@@ -813,10 +832,13 @@ export function apply(ctx, config = {}) {
         // deepen the rate limit it is reporting.
         const err = new Error(`HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`)
         err.httpStatus = res.status
-        // A 4xx body may carry a machine-readable `code` (e.g. "workspace_deleted").
+        // A 4xx body may carry a machine-readable `code` (e.g. "workspace_deleted"),
+        // or an ACP verdict (a 429 or 403 with `decision` deny/ask): that is
+        // ACP answering, and the pre-execute check applies it as a verdict.
         if (res.status >= 400 && res.status < 500) {
           const body = await res.json().catch(() => null)
           if (typeof body?.code === 'string') err.code = body.code
+          if (body && typeof body === 'object' && (body.decision === 'deny' || body.decision === 'ask')) err.verdict = body
         }
         throw err
       }
@@ -941,9 +963,12 @@ export function apply(ctx, config = {}) {
     // Read once per call: the body's claim and the ask branch must agree.
     const attended = attendance()
     let data
+    // A 4xx that carries ACP's deny/ask is a verdict, not a failed check.
+    const check = () => post('/govern/tool-use', checkPayload(exec, 'PreToolUse', attended), exec.signal)
+      .catch(e => { if (e?.verdict) return e.verdict; throw e })
     try {
       try {
-        data = await post('/govern/tool-use', checkPayload(exec, 'PreToolUse', attended), exec.signal)
+        data = await check()
       } catch (first) {
         // Retry once before applying the fail posture (gatewaystack-connect#690).
         // A confirmed incident on the Claude Code plugin: the gateway answered
@@ -953,7 +978,7 @@ export function apply(ctx, config = {}) {
         // Retry only a transport failure: an HTTP status is the server
         // answering, and a caller-cancelled call is already gone.
         if (first?.httpStatus !== undefined || exec.signal?.aborted) throw first
-        data = await post('/govern/tool-use', checkPayload(exec, 'PreToolUse', attended), exec.signal)
+        data = await check()
       }
     } catch (error) {
       if (error?.httpStatus === 401 || error?.httpStatus === 403) {
@@ -964,9 +989,11 @@ export function apply(ctx, config = {}) {
       // firewall in the way) proceeds on every tier with a notice, unless the
       // operator chose to fail closed. A call the caller cancelled is not an
       // ACP failure and keeps the posture below. No home dir reads as connected.
+      // The call must be logged and ~/.acp writable (so a first verdict can
+      // ever be recorded); otherwise the posture below applies.
       const dir = acpDir()
-      if (dir !== null && !exec.signal?.aborted && !operatorFailClosed(dir) && neverConnected(dir)) {
-        lapseLine({ kind: 'UNGOVERNED', tool: exec.name, tier: resolveTier(), detail, posture: 'never-connected' })
+      if (dir !== null && !exec.signal?.aborted && !operatorFailClosed(dir) && neverConnected(dir)
+        && logNeverConnected(dir, { kind: 'UNGOVERNED', tool: exec.name, tier: resolveTier(), detail, posture: 'never-connected' })) {
         if (claimNotProtectedNotice(dir)) ctx.logger.warn(notProtectedMessage(detail))
         return next()
       }
