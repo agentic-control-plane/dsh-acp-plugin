@@ -28,12 +28,16 @@ This is a native Cordis plugin on dsh's typed interception points, not a shell-h
 > dsh itself requires **Node 24.9 or later**. On an older Node the harness fails at boot with errors that don't name the cause. Run `fnm install 24` first.
 
 ```sh
-curl -sf https://agenticcontrolplane.com/install.sh | bash
+curl -sf https://agenticcontrolplane.com/install.sh | bash -s -- --only=dsh
 ```
 
 That detects dsh, installs this plugin into every profile you have, opens your
 browser once to sign in, and saves the key to `~/.acp/credentials`, which the
 plugin reads on its own. There is no token to copy and nothing to export.
+
+### Verify the active profile
+
+Start a fresh dsh session with the profile you use. Ask the agent to run `pwd` with its shell tool. Compare the call in dsh’s Trajectory log with the decision in [Activity → Calls](https://cloud.agenticcontrolplane.com/activity). Seeing it only in Trajectory is not proof that ACP checked it.
 
 <details>
 <summary>Manual install</summary>
